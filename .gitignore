@@ -1,0 +1,20 @@
+# made by the game when it runs: personal settings, saves, logs, textures and language text (never upload these)
+roadkill.cfg
+roadkill.log
+saves/
+textures/
+host/
+languages/
+
+# made by the build from your own copy of the game (never upload these: they come from the game's program)
+SLUS_206.87
+*.iso
+gen/
+gen_vu1/
+build/
+
+# test output
+run/
+nettest/
+synctest/
+*.bmp

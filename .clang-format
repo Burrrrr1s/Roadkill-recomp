@@ -1,0 +1,19 @@
+# Code style for the hand-written code (runtime/, tools/). gen/ and gen_vu1/ are generated and not formatted.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 120
+PointerAlignment: Right
+SortIncludes: Never
+ReflowComments: false
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: Inline
+AllowShortEnumsOnASingleLine: true
+IndentCaseLabels: true
+MaxEmptyLinesToKeep: 1
+AlignTrailingComments:
+  Kind: Leave
+SpacesBeforeTrailingComments: 1

@@ -1,0 +1,64 @@
+# 18 — Languages
+
+The port runs the US program (SLUS_206.87, 60 fps). French, Spanish and Italian text comes from the Europe disc (SLES_518.42, "En,Fr,Es,It"). The Europe program itself is not used: the US one already has the same translation system, and the Europe one would need every fix redone plus 50 Hz timing.
+
+## The game's translation system (newmsg.cpp)
+
+| What | Where |
+|---|---|
+| load the list | `FUN_001c90b8(".\msglist.txt")`, called once at start from FUN_001abd18 |
+| keys (English text) | pointers at 0x5aca78, 2000 at most |
+| translations | pointers at 0x5ae9b8, same order |
+| count / buffer | 0x4cc448 / 0x4cc44c (game malloc FUN_0032ca58, freed by FUN_001c95d0 on exit) |
+| look up | `FUN_001c9608(text)`: binary search with strcmp (FUN_00332d0c), returns the translation or the text itself; ~560 callers |
+
+File format: a header (`Version` 0, `Double byte support` 0, `Double byte font` "..."), then one line per text: `"English", "translated"`. Inside quotes: `\n`, `\t`, `\'`, `\\`; a quote ends the text. The character set is Windows-1252. The game's fonts already have the accented letters; US and Europe fonts are the same apart from NOTEVOFONT.
+
+The US disc has no msglist.txt: its `engtxt.pod` holds only a build list. So nothing is translated there. The Europe disc has `fretxt.pod`, `spatxt.pod` and `itatxt.pod`, each one `MSGLIST.TXT` with 1137 texts.
+
+## What the port does (runtime/lang.cpp)
+
+- **Hook:** `001c90b8 wrap:msglist_load` (overrides.txt). After the game's own load (which finds nothing), it fills the tables itself:
+  - the chosen language's list;
+  - the texts this port added (table `OURS`, UTF-8 in the source, converted to Windows-1252);
+  - sorted with std::map, which uses the same byte order as strcmp.
+- **Settings:** `language=0..3` in roadkill.cfg (English, French, Spanish, Italian), and `eu_iso=` for the Europe disc image.
+- **Where the text comes from:**
+  - `languages\french.txt` / `spanish.txt` / `italian.txt` beside the exe, if present.
+  - Otherwise the Europe image: `eu_iso=`, else any `.iso` beside the US image or the exe that holds SLES_518.42, else a file dialog (once per session, never in test runs).
+  - Text read from the image is saved to `languages\`. After that the Europe disc is not needed, and the files can be edited.
+- **Changing the language while playing:** Options → Language (title Options and pause Options). The tables are freed and filled again. Then:
+  - Rows the current page already built (and the pause tab names) are put through `lang_retranslate`: what is on screen → its English text (reverse table) → the new language.
+  - Copies the game made once at start are rewritten, in the game object `rd32(0x4cb850)`:
+    - control names at +0x59a4 + i*0x20 (English at +0x5504, 37 of them);
+    - controller layout names ("Default") at +0x5f70 + k*0x14c, with +0x660c of them.
+  - Anything else the game looks up each time it builds a page or draws, so it changes on the next page.
+- **A language whose text can't be found** is skipped (the row moves on to the next one, ending at English).
+
+## Our own texts
+
+Everything net.cpp and hle.cpp add goes through `tr()` / `trf()` ("%s" parts). Limits:
+- menu rows hold 63 characters (64 bytes, then the row's page fields);
+- the lines at the bottom of the screen hold 75 (title item slots 12..23 run up to the buttons at +0x720);
+- the "Start Game" hint is replaced by "Change", 15 characters.
+
+The armed Exit/Quit row texts were shortened to fit 63 ("Press again to go to the title (unsaved progress is lost)"). The yes/no question of Save Game is put into the game's own buffer in English; the game translates it through the table (OURS is in it).
+
+The title Options page has 11 rows now (Language added), so its rows are drawn at 90% spacing (`g_rowScale`) to keep clear of the button hints.
+
+## Not translated
+
+- Pictures with English words in them (loading screens, the FAILURE stamp, ...): the Europe ps2art.pod is ~1 MB bigger, and might hold other versions. Not looked at yet.
+- Speech and radio: the Europe disc has the same PS2SOUND.POD.
+- Movies.
+
+## Mission help texts and accented letters (lang.cpp)
+
+- **Placeholders.** Help texts like "Press [Hand Brake] to use the handbrake." are finished by the script command (FUN_0017b048): each `[name]` is replaced with the button (FUN_001ed008) *before* the translation lookup, so the lookup never matched (the list's keys keep the placeholders).
+  - Wrap of FUN_001ed008: remembers button text -> `[name]`.
+  - Wrap of FUN_001c9608: on a miss, puts the placeholders back, looks up again, puts the buttons into the translation, and returns a copy in game memory (malloc, once per text).
+  - Tested: "Appuyez sur [icon] pour freiner ou s'arrêter."
+- **Signed characters.** The font functions FUN_00189b58, FUN_0018b0d0 (draw a character), FUN_0018bdb8 and FUN_0018bdf0 (width) get each character as a signed char, so bytes 0x80+ arrived as -128..-1. The wraps make such values 0..255 again.
+  - The widths are right now.
+  - In the tutorial box the accented letters themselves still came out blank in the test runs (another path draws them; not followed further).
+- **The Europe font is not needed.** The Europe NOTEVOFONT is laid out differently, but the US font already has all the accented letters. Swapping in the Europe font was tried and dropped. (Each level package in PS2PKG.POD also holds a copy of the font picture, 15 in all.)

@@ -1,0 +1,9 @@
+﻿Third-party code in this project
+================================
+
+runtime/gs.cpp - GS local-memory swizzle tables (block/column layouts for PSMCT32/Z32/CT16/CT16S/Z16/Z16S/T8/T4)
+  are taken from Play! (https://github.com/jpd002/Play-), Source/gs/GsPixelFormats.cpp.
+  Licence: BSD 2-clause, Copyright (c) 2006-2026, Jean-Philip Desjardins. Full text: THIRD_PARTY_PLAY_LICENSE.txt
+
+Reference-only (no code copied, GPL): pcsx2, PS2Recomp.
+Reference-only (headers/constants): ps2sdk (AFL 2.0).

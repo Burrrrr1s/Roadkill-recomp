@@ -1,0 +1,14 @@
+prefix=/c/re-work/roadkill/recomp/ffmpeg
+exec_prefix=${prefix}
+libdir=/c/re-work/roadkill/recomp/ffmpeg/lib
+includedir=/c/re-work/roadkill/recomp/ffmpeg/include
+
+Name: libavutil
+Description: FFmpeg utility library
+Version: 61.21.102
+Requires: 
+Requires.private: 
+Conflicts:
+Libs: -L${libdir}  -lavutil 
+Libs.private: -lm -luser32 -lbcrypt -latomic
+Cflags: -I${includedir}
