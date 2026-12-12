@@ -6,8 +6,9 @@
 // drew a frame and before it simulates the next one.
 //   RK_NET=host:<port>               wait for a client on that UDP port, then send to it (host:127.0.0.1:<port> = this PC only)
 //   RK_NET=client:<host>:<port>      e.g. client:127.0.0.1:27015
-// Players find each other on the local network with an 8-digit code (Split-Screen / Online screens below). Not done: more than
-// 2 PCs, reliability beyond keyframes, compression, prediction/smoothing.
+// Players find each other on the local network with an 8-digit code (Split-Screen / Online screens below). Up to 4 PCs: the host
+// and 3 that join, one player each (the host's own split-screen players take free slots too). Not done: reliability beyond
+// keyframes, compression, prediction/smoothing.
 #include "rt.h"
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -127,21 +128,61 @@ struct Setup {
     char names[4][NAME_LEN];
 };
 std::string g_names[4]; // name of each slot in the current online match (game thread only)
-// Lobby mirror ("RKL1", both ways, every 6 VBLANKs outside a match): this PC's player 1 on the multiplayer screens: its join page
-// (3 press START, 4 choosing, 5 finished, 6 arena screen), cursor, choices row, name, and the arena screen's values. The other PC
-// shows that player live in a slot of its own join screen, and the client's arena screen shows the host's arena choice.
+// Lobby ("RKL1", client -> host, every 6 VBLANKs outside a match): the client's player 1 on the multiplayer screens: its join page
+// (3 press START, 4 choosing, 5 finished, 6 arena screen), cursor, choices row and name. The host shows that player live in a
+// slot of its own join screen.
 const u32 MAGIC_LOBBY = 0x524b4c31;
 struct Lobby {
     u32 magic, page, cursor, row[7], arena, kills, option;
     char name[NAME_LEN];
 };
-Lobby g_lobbyIn = {};
-int g_lobbyAt = -1000; // newest from the other PC, and the VBLANK it came
-int g_standSlot = -1; // client: the slot showing the host's player
-bool g_readySeen = false;
-Ready g_ready; // host: the client's row
-int g_remoteSlot = -1; // host: the slot played on the client
-Setup g_setupOut;
+// Room ("RKM1", host -> each client, every 6 VBLANKs outside a match): every slot of the host's join screen (page, cursor,
+// choices, name), the arena screen's values, and which slot is that client's own player ("you", ~0 before it has one). The
+// client shows the other players in free slots of its own join screen, and its arena screen shows the host's arena choice.
+const u32 MAGIC_ROOM = 0x524b4d31;
+struct Room {
+    u32 magic, you, arena, kills, option, page[4], cursor[4], row[4][7];
+    char names[4][NAME_LEN];
+};
+Room g_roomIn = {}; // client: newest from the host
+int g_roomAt = -1000; // and the VBLANK it came
+int g_stand[4] = {-1, -1, -1, -1}; // client: the local slot showing the host's slot k
+// The PCs that joined this host (at most 3). The receiver adds them and fills in what they send (under g_mx); the game thread
+// gives each a player slot (slot) and drops the ones that went quiet.
+const u32 MAGIC_FULL = 0x524b4631; // "RKF1": host -> a PC asking for its code when 3 have already joined
+enum { MAX_PEERS = 3, PEER_TIMEOUT = 300 }; // VBLANKs without a packet before a PC counts as gone (outside a match)
+struct Peer {
+    bool used = false;
+    sockaddr_in addr = {};
+    int heardAt = 0;
+    int slot = -1; // its player's slot on this host (game thread)
+    bool readySeen = false;
+    Ready ready = {};
+    Lobby lobby = {};
+    int lobbyAt = -1000;
+    Setup setup = {}; // the match setup sent to it
+};
+Peer g_peers[MAX_PEERS];
+int findPeer(const sockaddr_in &a) {
+    for (int i = 0; i < MAX_PEERS; i++)
+        if (g_peers[i].used && g_peers[i].addr.sin_addr.s_addr == a.sin_addr.s_addr &&
+            g_peers[i].addr.sin_port == a.sin_port)
+            return i;
+    return -1;
+}
+int freePeer() {
+    for (int i = 0; i < MAX_PEERS; i++)
+        if (!g_peers[i].used)
+            return i;
+    return -1;
+}
+bool isPeerSlot(int p) { // game thread
+    for (auto &pr : g_peers)
+        if (pr.used && pr.slot == p)
+            return true;
+    return false;
+}
+std::atomic<bool> g_full{false}; // client: the game with this code is full
 int g_setupUntil = -1; // host: resend the setup for a while (UDP)
 bool g_setupPending = false;
 Setup g_setupIn;
@@ -187,9 +228,21 @@ void receiver(SOCKET sock) {
             u32 code;
             memcpy(&code, &buf[4], 4);
             if (g_role == HOST && g_code && code == g_code) {
-                u32 a[2] = {MAGIC_ANSWER, code};
+                bool room;
+                {
+                    std::lock_guard<std::mutex> lk(g_mx);
+                    room = findPeer(from) >= 0 || freePeer() >= 0;
+                }
+                u32 a[2] = {room ? MAGIC_ANSWER : MAGIC_FULL, code};
                 sendto(sock, (const char *)a, 8, 0, (sockaddr *)&from, sizeof from);
             }
+            continue;
+        }
+        if (n == 8 && !memcmp(buf.data(), &MAGIC_FULL, 4)) {
+            u32 code;
+            memcpy(&code, &buf[4], 4);
+            if (g_role == CLIENT && !g_havePeer && g_code && code == g_code)
+                g_full = true;
             continue;
         }
         if (n == 8 && !memcmp(buf.data(), &MAGIC_ANSWER, 4)) {
@@ -197,6 +250,7 @@ void receiver(SOCKET sock) {
             memcpy(&code, &buf[4], 4);
             if (g_role == CLIENT && !g_havePeer && g_code && code == g_code) {
                 g_peer = from;
+                g_full = false;
                 g_havePeer = true;
                 rt_log("[net] found the game %08u at %s:%d\n", code, inet_ntoa(from.sin_addr), ntohs(from.sin_port));
             }
@@ -206,28 +260,35 @@ void receiver(SOCKET sock) {
             continue; // still looking: nothing else counts
         if (g_role == CLIENT)
             g_hostHeardAt = GetTickCount64();
-        if (g_role == HOST) { // any packet from a client = "send to me"
-            if (!g_havePeer)
-                rt_log("[net] client %s:%d joined\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
-            g_peer = from;
-            g_havePeer = true;
+        if (g_role == HOST) { // any packet from a new address = a PC joining ("send to me"), while there is room
+            std::lock_guard<std::mutex> lk(g_mx);
+            int i = findPeer(from);
+            if (i < 0) {
+                i = freePeer();
+                if (i < 0)
+                    continue; // full
+                g_peers[i] = Peer();
+                g_peers[i].used = true;
+                g_peers[i].addr = from;
+                g_havePeer = true;
+                rt_log("[net] PC %s:%d joined\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+            }
+            Peer &pr = g_peers[i];
+            pr.heardAt = g_vblankCount;
             if (n == (int)sizeof(Lobby) && !memcmp(buf.data(), &MAGIC_LOBBY, 4)) {
-                std::lock_guard<std::mutex> lk(g_mx);
-                memcpy(&g_lobbyIn, buf.data(), sizeof g_lobbyIn);
-                g_lobbyAt = g_vblankCount;
+                memcpy(&pr.lobby, buf.data(), sizeof pr.lobby);
+                pr.lobbyAt = g_vblankCount;
             }
             if (n == (int)sizeof(Ready) && !memcmp(buf.data(), &MAGIC_READY, 4)) {
-                std::lock_guard<std::mutex> lk(g_mx);
-                if (!g_readySeen)
-                    rt_log("[net] client is ready on the arena screen\n");
-                memcpy(&g_ready, buf.data(), sizeof g_ready);
-                g_readySeen = true;
+                if (!pr.readySeen)
+                    rt_log("[net] PC %d is ready on the arena screen\n", i + 1);
+                memcpy(&pr.ready, buf.data(), sizeof pr.ready);
+                pr.readySeen = true;
             }
             InputPacket ip;
-            if (n == (int)sizeof ip && !memcmp(buf.data(), &MAGIC_IN, 4)) { // the client's controller for its slot
+            if (n == (int)sizeof ip && !memcmp(buf.data(), &MAGIC_IN, 4)) { // a client's controller for its slot
                 memcpy(&ip, buf.data(), sizeof ip);
                 if (ip.slot < 4) {
-                    std::lock_guard<std::mutex> lk(g_mx);
                     Remote &r = g_remote[ip.slot];
                     if (!r.seen || (s32)(ip.frame - r.frame) > 0) {
                         if (!r.seen)
@@ -240,10 +301,10 @@ void receiver(SOCKET sock) {
                     }
                 }
             }
-        } else if (n == (int)sizeof(Lobby) && !memcmp(buf.data(), &MAGIC_LOBBY, 4)) {
+        } else if (n == (int)sizeof(Room) && !memcmp(buf.data(), &MAGIC_ROOM, 4)) {
             std::lock_guard<std::mutex> lk(g_mx);
-            memcpy(&g_lobbyIn, buf.data(), sizeof g_lobbyIn);
-            g_lobbyAt = g_vblankCount;
+            memcpy(&g_roomIn, buf.data(), sizeof g_roomIn);
+            g_roomAt = g_vblankCount;
         } else if (n == (int)sizeof(PadsPacket) && !memcmp(buf.data(), &MAGIC_PADS, 4)) {
             PadsPacket p;
             memcpy(&p, buf.data(), sizeof p);
@@ -311,11 +372,13 @@ void stop() {
     g_sent.clear();
     for (auto &r : g_remote)
         r = Remote();
-    g_readySeen = false;
-    g_remoteSlot = -1;
-    g_standSlot = -1;
-    g_lobbyAt = -1000;
-    g_lobbyIn.magic = 0;
+    for (auto &pr : g_peers)
+        pr = Peer();
+    for (int &s : g_stand)
+        s = -1;
+    g_roomAt = -1000;
+    g_roomIn.magic = 0;
+    g_full = false;
     g_setupUntil = -1;
     g_setupPending = false;
     g_clientSlots = 0;
@@ -436,9 +499,29 @@ bool start(const std::string &s) {
     return true;
 }
 
-// Host: one VBLANK of state as packets of runs {u32 addr, u16 count, u16 0, count words}.
+// Host: the addresses of the PCs that joined.
+std::vector<sockaddr_in> peerAddrs() {
+    std::vector<sockaddr_in> v;
+    std::lock_guard<std::mutex> lk(g_mx);
+    for (auto &pr : g_peers)
+        if (pr.used)
+            v.push_back(pr.addr);
+    return v;
+}
+// To every PC that joined (host), or to the host (client).
+void sendAll(const void *p, int n) {
+    if (g_role == HOST) {
+        for (auto &a : peerAddrs())
+            sendto(g_sock, (const char *)p, n, 0, (const sockaddr *)&a, sizeof a);
+    } else if (g_role == CLIENT && g_havePeer)
+        sendto(g_sock, (const char *)p, n, 0, (const sockaddr *)&g_peer, sizeof g_peer);
+}
+
+// Host: one VBLANK of state as packets of runs {u32 addr, u16 count, u16 0, count words}, the same packets to every PC (a PC
+// that joins later has all of it at the next keyframe).
 void hostSend() {
-    if (!g_havePeer)
+    const std::vector<sockaddr_in> to = peerAddrs();
+    if (to.empty())
         return;
     bool key = g_vblankCount % KEYFRAME == 0;
     std::vector<u8> pkt;
@@ -447,7 +530,8 @@ void hostSend() {
         if (!runs)
             return;
         memcpy(&pkt[8], &runs, 4);
-        sendto(g_sock, (const char *)pkt.data(), (int)pkt.size(), 0, (sockaddr *)&g_peer, sizeof g_peer);
+        for (auto &a : to)
+            sendto(g_sock, (const char *)pkt.data(), (int)pkt.size(), 0, (const sockaddr *)&a, sizeof a);
         g_stats.packets++;
         g_stats.bytes += pkt.size();
         pkt.clear();
@@ -593,20 +677,20 @@ void F_002b2428(R5900 *c) { // multiplayer arena screen
                    s.slot + 1);
         } else {
             { // the host's arena choice, live; this screen's own up/down/left/right do nothing
-                Lobby in;
+                Room in;
                 bool live;
                 {
                     std::lock_guard<std::mutex> lk(g_mx);
-                    in = g_lobbyIn;
-                    live = in.magic == MAGIC_LOBBY && g_vblankCount - g_lobbyAt < 60;
+                    in = g_roomIn;
+                    live = in.magic == MAGIC_ROOM && g_vblankCount - g_roomAt < 60;
                 }
-                if (live && in.page == 6) {
+                if (live && in.page[0] == 6) {
                     for (u32 k = 0x721; k < 0x728; k++)
                         wr8(ui + k, 0);
                     wr32(ARENA, in.arena);
                     wr32(KILLS, in.kills);
                     wr32(OPTION, in.option);
-                    wr32(ui + 0x734 + rd32(ui + 0x72c) * 4, in.cursor);
+                    wr32(ui + 0x734 + rd32(ui + 0x72c) * 4, in.cursor[0]);
                 }
             }
             static bool told = false;
@@ -630,49 +714,73 @@ void F_002b2428(R5900 *c) { // multiplayer arena screen
         O_002b2428(c);
         return;
     }
-    // host: the client's player already has its slot from the join screen (F_002b1540)
-    int slot = confirm ? g_remoteSlot : -1;
-    if (slot >= 0) {
-        Ready r;
+    // host: each joined PC's player already has its slot from the join screen (F_002b1540); its latest choices go in
+    Peer snap[MAX_PEERS];
+    bool any = false;
+    if (confirm) {
         {
             std::lock_guard<std::mutex> lk(g_mx);
-            r = g_ready;
+            for (int i = 0; i < MAX_PEERS; i++)
+                snap[i] = g_peers[i];
         }
-        for (int k = 0; k < 7; k++)
-            wr32(TABLE + slot * 0x1c + k * 4, r.row[k]);
-        if (g_localPlayer < 0)
+        for (auto &pr : snap) {
+            if (!pr.used || pr.slot < 0)
+                continue;
+            const u32 *row = pr.readySeen ? pr.ready.row : pr.lobby.row;
+            for (int k = 0; k < 7; k++)
+                wr32(TABLE + pr.slot * 0x1c + k * 4, row[k]);
+            any = true;
+        }
+        if (any && g_localPlayer < 0)
             g_localPlayer = 0; // the host shows its own player 1
     }
     O_002b2428(c);
-    if (confirm && slot >= 0) {
-        Setup s = {MAGIC_SETUP, (u32)GetTickCount(), (u32)slot, rd32(ARENA), rd32(KILLS), rd32(OPTION), {}, {}};
+    if (confirm && any) {
+        Setup s = {MAGIC_SETUP, (u32)GetTickCount(), 0, rd32(ARENA), rd32(KILLS), rd32(OPTION), {}, {}};
         for (int k = 0; k < 28; k++)
             s.table[k] = rd32(TABLE + k * 4);
         for (int k = 0; k < 8; k++)
             s.joins[k] = rd32(ui + 0x744 + k * 4);
-        std::string remote;
-        {
-            std::lock_guard<std::mutex> lk(g_mx);
-            remote = getName(g_ready.name);
-        }
-        for (int k = 0; k < 4; k++) { // this PC's player 1 = my name; the client's slot = its name; other players here
-            g_names[k] = k == 0      ? myName()
-                         : k == slot ? (remote.empty() ? tr("Player") : remote)
-                                     : trf("Player %s", std::to_string(k + 1));
+        for (int k = 0; k < 4;
+             k++) // this PC's player 1 = my name; each joined PC's slot = its name; other players here
+            g_names[k] = k == 0 ? myName() : trf("Player %s", std::to_string(k + 1));
+        for (auto &pr : snap)
+            if (pr.used && pr.slot >= 0) {
+                std::string n = getName(pr.readySeen ? pr.ready.name : pr.lobby.name);
+                g_names[pr.slot] = n.empty() ? tr("Player") : n;
+            }
+        for (int k = 0; k < 4; k++)
             putName(s.names[k], g_names[k]);
-        }
-        g_setupOut = s;
+        int pcs = 0;
+        for (int i = 0; i < MAX_PEERS; i++)
+            if (snap[i].used && snap[i].slot >= 0) {
+                s.slot = (u32)snap[i].slot;
+                g_peers[i].setup = s;
+                pcs++;
+                rt_log("[net] %s (PC %d) is player %d\n", g_names[snap[i].slot].c_str(), i + 1, snap[i].slot + 1);
+            }
         g_setupUntil = g_vblankCount + 600;
-        rt_log("[net] match started: arena %u, kill limit %u, client is player %d\n", s.arena, s.kills, slot + 1);
+        rt_log("[net] match started: arena %u, kill limit %u, %d other PC(s)\n", s.arena, s.kills, pcs);
     }
 }
 // A slot played on another PC counts as plugged in, or the game pauses with "Please reconnect the controller".
-//   host: the client's slot. client: every slot of the host's match (the setup's joined flags, UI +0x754 = joins[4..7]).
+//   host: the joined PCs' slots. client: every slot of the host's match (the setup's joined flags, UI +0x754 = joins[4..7]),
+//   and on the join screen the slots showing the other players.
 bool net_remote_plugged(int p) {
     if (p < 0 || p >= 4)
         return false;
-    return g_role == HOST ? p == g_remoteSlot
-                          : g_role == CLIENT && ((g_clientSlots >> p & 1) || (p == g_standSlot && !net_match_active()));
+    if (g_role == HOST)
+        return isPeerSlot(p);
+    if (g_role != CLIENT)
+        return false;
+    if (g_clientSlots >> p & 1)
+        return true;
+    if (net_match_active())
+        return false;
+    for (int s : g_stand)
+        if (s == p)
+            return true;
+    return false;
 }
 
 // Multiplayer join screen (core/ui.cpp FUN_002b1540, called with 2 every frame). Per slot, UI +0x744: 3 empty, 4 choosing, 5 finished
@@ -734,23 +842,25 @@ static void lobbyStep(R5900 *c) {
     auto state = [&](int k) {
         return (int)rd32(ui + 0x744 + k * 4);
     };
+    // a slot already showing another PC's player is not empty, even while that player is on "press START"
+    auto taken = [&](int k) {
+        if (g_role == HOST)
+            return isPeerSlot(k);
+        for (int s : g_stand)
+            if (s == k)
+                return true;
+        return false;
+    };
     auto firstEmpty = [&] {
         for (int k = 1; k < 4; k++)
-            if (state(k) == 3)
+            if (state(k) == 3 && !taken(k))
                 return k;
         return -1;
     };
-    Lobby in;
-    bool live;
-    {
-        std::lock_guard<std::mutex> lk(g_mx);
-        in = g_lobbyIn;
-        live = in.magic == MAGIC_LOBBY && g_vblankCount - g_lobbyAt < 60;
-    }
-    // The other PC's player, live, in one of this screen's slots: its page (3 press START, 4 choosing, 5 finished; its arena screen
+    // Another PC's player, live, in one of this screen's slots: its page (3 press START, 4 choosing, 5 finished; its arena screen
     // counts as finished), its cursor and its choices. Entering "choosing" runs the page's set-up (the option lines) as the game does.
-    auto mirror = [&](int slot) {
-        int page = in.page == 6 ? 5 : (int)in.page;
+    auto mirror = [&](int slot, u32 inPage, u32 cursor, const u32 *row) {
+        int page = inPage == 6 ? 5 : (int)inPage;
         if (page < 3 || page > 5)
             return;
         if (page == 4 && state(slot) != 4 && state(0) != 4 && state(0) != 3) {
@@ -758,39 +868,47 @@ static void lobbyStep(R5900 *c) {
             O_002b0770(c);
         }
         wr32(ui + 0x744 + slot * 4, (u32)page);
-        wr32(ui + 0x734 + slot * 4, in.cursor);
+        wr32(ui + 0x734 + slot * 4, cursor);
         for (int k = 0; k < 7; k++)
-            wr32(TABLE + slot * 0x1c + k * 4, in.row[k]);
+            wr32(TABLE + slot * 0x1c + k * 4, row[k]);
     };
-    if (g_role == HOST) {
-        bool ready;
-        Ready r;
+    // a slot that stops showing another PC's player is empty again
+    auto release = [&](int slot) {
+        if (state(slot) == 4 || state(slot) == 5)
+            wr32(ui + 0x744 + slot * 4, 3);
+    };
+    if (g_role ==
+        HOST) { // each joined PC's player in a slot of its own (the copy: the guest calls below must not hold g_mx)
+        Peer snap[MAX_PEERS];
         {
             std::lock_guard<std::mutex> lk(g_mx);
-            ready = g_readySeen;
-            r = g_ready;
+            for (int i = 0; i < MAX_PEERS; i++)
+                snap[i] = g_peers[i];
         }
-        if (live && in.page >= 3 && in.page <= 6) {
-            if (g_remoteSlot < 0 || state(g_remoteSlot) < 3 || state(g_remoteSlot) > 5) {
-                g_remoteSlot = firstEmpty();
-                if (g_remoteSlot >= 0)
-                    rt_log("[net] the client's player is player %d\n", g_remoteSlot + 1);
+        for (int i = 0; i < MAX_PEERS; i++) {
+            Peer &pr = g_peers[i];
+            if (!snap[i].used)
+                continue;
+            const Lobby &in = snap[i].lobby;
+            bool live = in.magic == MAGIC_LOBBY && g_vblankCount - snap[i].lobbyAt < 60;
+            if (!live) {
+                if (pr.slot >= 0) {
+                    release(pr.slot);
+                    rt_log("[net] PC %d stopped answering: player %d is free\n", i + 1, pr.slot + 1);
+                    pr.slot = -1;
+                }
+                continue;
             }
-            if (g_remoteSlot >= 0)
-                mirror(g_remoteSlot);
-        } else if (ready) { // no live view (older copy): the client's player once it has finished
-            if (g_remoteSlot < 0 || (state(g_remoteSlot) != 5 && state(g_remoteSlot) != 3)) {
-                g_remoteSlot = firstEmpty();
-                if (g_remoteSlot >= 0)
-                    rt_log("[net] the client joins as player %d\n", g_remoteSlot + 1);
-                else
-                    rt_log("[net] no free player slot for the client\n");
+            if (in.page < 3 || in.page > 6)
+                continue;
+            if (pr.slot < 0 || state(pr.slot) < 3 || state(pr.slot) > 5) {
+                pr.slot = -1;
+                pr.slot = firstEmpty();
+                if (pr.slot >= 0)
+                    rt_log("[net] PC %d's player is player %d\n", i + 1, pr.slot + 1);
             }
-            if (g_remoteSlot >= 0) {
-                wr32(ui + 0x744 + g_remoteSlot * 4, 5);
-                for (int k = 0; k < 7; k++)
-                    wr32(TABLE + g_remoteSlot * 0x1c + k * 4, r.row[k]);
-            }
+            if (pr.slot >= 0)
+                mirror(pr.slot, in.page, in.cursor, in.row);
         }
         return;
     }
@@ -805,36 +923,82 @@ static void lobbyStep(R5900 *c) {
             sendto(g_sock, (const char *)&r, sizeof r, 0, (sockaddr *)&g_peer, sizeof g_peer);
         }
     }
-    bool show = live ? in.page >= 3 && in.page <= 6 : state(0) == 5 && g_hostSeen;
-    if (!show)
-        return;
-    if (g_standSlot < 0 || state(g_standSlot) < 3 || state(g_standSlot) > 5) {
-        g_standSlot = firstEmpty();
-        if (g_standSlot >= 0)
-            rt_log("[net] host's player shown as player %d\n", g_standSlot + 1);
+    // client: every player of the host's join screen except this PC's own, each in a free slot here
+    Room in;
+    bool live;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        in = g_roomIn;
+        live = in.magic == MAGIC_ROOM && g_vblankCount - g_roomAt < 60;
     }
-    if (g_standSlot < 0)
+    if (!live)
         return;
-    if (live)
-        mirror(g_standSlot);
-    else
-        wr32(ui + 0x744 + g_standSlot * 4, 5);
-}
-// The lobby message: this PC's player 1 on the multiplayer screens (net_vblank, every 6 VBLANKs outside a match).
-static void sendLobby() {
-    u32 ui = rd32(UI_PTR);
-    Lobby l = {MAGIC_LOBBY, 0, 0, {}, rd32(ARENA), rd32(KILLS), rd32(OPTION), {}};
-    if (ui && !chooserUp()) {
-        u32 page = rd32(ui + 0x744);
-        if (page >= 3 && page <= 6) {
-            l.page = page;
-            l.cursor = rd32(ui + 0x734);
+    for (int k = 0; k < 4; k++) {
+        bool want = k != (int)in.you && in.page[k] >= 4 && in.page[k] <= 6;
+        int &s = g_stand[k];
+        if (want && (s < 0 || state(s) < 3 || state(s) > 5)) {
+            s = -1;
+            s = firstEmpty();
+            if (s >= 0)
+                rt_log("[net] the host's player %d is shown as player %d\n", k + 1, s + 1);
+        }
+        if (s < 0)
+            continue;
+        if (want)
+            mirror(s, in.page[k], in.cursor[k], in.row[k]);
+        else {
+            release(s);
+            s = -1;
         }
     }
-    for (int k = 0; k < 7; k++)
-        l.row[k] = rd32(TABLE + k * 4);
-    putName(l.name, myName());
-    sendto(g_sock, (const char *)&l, sizeof l, 0, (sockaddr *)&g_peer, sizeof g_peer);
+}
+// The lobby messages (net_vblank, every 6 VBLANKs outside a match). Client: this PC's player 1 on the multiplayer screens. Host:
+// every slot of its join screen, to each joined PC with that PC's own slot.
+static void sendLobby() {
+    u32 ui = rd32(UI_PTR);
+    const bool onJoin = ui && !chooserUp();
+    if (g_role == CLIENT) {
+        Lobby l = {MAGIC_LOBBY, 0, 0, {}, rd32(ARENA), rd32(KILLS), rd32(OPTION), {}};
+        if (onJoin) {
+            u32 page = rd32(ui + 0x744);
+            if (page >= 3 && page <= 6) {
+                l.page = page;
+                l.cursor = rd32(ui + 0x734);
+            }
+        }
+        for (int k = 0; k < 7; k++)
+            l.row[k] = rd32(TABLE + k * 4);
+        putName(l.name, myName());
+        sendAll(&l, sizeof l);
+        return;
+    }
+    Room r = {MAGIC_ROOM, ~0u, rd32(ARENA), rd32(KILLS), rd32(OPTION), {}, {}, {}, {}};
+    for (int k = 0; k < 4; k++) {
+        if (onJoin) {
+            u32 page = rd32(ui + 0x744 + k * 4);
+            if (page >= 3 && page <= 6) {
+                r.page[k] = page;
+                r.cursor[k] = rd32(ui + 0x734 + k * 4);
+            }
+        }
+        for (int j = 0; j < 7; j++)
+            r.row[k][j] = rd32(TABLE + k * 0x1c + j * 4);
+    }
+    putName(r.names[0], myName());
+    std::vector<std::pair<sockaddr_in, int>> to;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        for (auto &pr : g_peers)
+            if (pr.used) {
+                to.push_back({pr.addr, pr.slot});
+                if (pr.slot >= 0)
+                    putName(r.names[pr.slot], getName(pr.lobby.name));
+            }
+    }
+    for (auto &[addr, slot] : to) {
+        r.you = slot >= 0 ? (u32)slot : ~0u;
+        sendto(g_sock, (const char *)&r, sizeof r, 0, (const sockaddr *)&addr, sizeof addr);
+    }
 }
 
 // pad.cpp, once per VBLANK on the game thread.
@@ -854,8 +1018,8 @@ bool net_remote_pad(int p, u16 *btn, u8 stick[4]) {
     std::lock_guard<std::mutex> lk(g_mx);
     Remote &r = g_remote[p];
     bool fresh = r.seen && g_vblankCount - r.at <= REMOTE_STALE;
-    // client's slot, nothing heard yet: idle
-    if (p == g_remoteSlot && !fresh) {
+    // a joined PC's slot, nothing heard yet: idle
+    if (!fresh && isPeerSlot(p)) {
         *btn = 0;
         memset(stick, 0x80, 4);
         return true;
@@ -1217,8 +1381,9 @@ static void chooser(R5900 *c, int op) {
     for (int k = 0; k < 2; k++)
         ui_text_big(c, x + 0x10, top + 0x38 + k * 0x2c, k == g_chSel ? on : off, item[k], 13 + k, 1.6f);
     if (g_ch == CH_ONLINE) {
-        ui_text(c, 0x20, h - 0x38, 0xffe1e1e1, tr("Host: get a code for the other player.  Join: type their code."), 0);
-        ui_text(c, 0x20, h - 0x26, 0xfff0c02d, tr("Both PCs must be on the same home network."), 1);
+        ui_text(c, 0x20, h - 0x38, 0xffe1e1e1, tr("Host: get a code for the other players.  Join: type their code."),
+                0);
+        ui_text(c, 0x20, h - 0x26, 0xfff0c02d, tr("All PCs must be on the same home network (up to 4)."), 1);
     }
 }
 
@@ -1235,29 +1400,37 @@ static void joinUi(R5900 *c, int op) {
     const int mode = g_role == HOST ? 1 : g_role == CLIENT ? 2 : 0;
     std::string l0, l1, l2;
     bool heard = GetTickCount64() - g_hostHeardAt.load() < 3000;
-    std::string remote;
-    bool ready;
+    // host: the joined PCs' players, "Name (player)", and whether one is connected without a slot yet
+    std::string joined;
+    bool connected = false;
     {
         std::lock_guard<std::mutex> lk(g_mx);
-        ready = g_readySeen;
-        remote = ready ? getName(g_ready.name) : g_lobbyIn.magic == MAGIC_LOBBY ? getName(g_lobbyIn.name) : "";
+        for (auto &pr : g_peers) {
+            if (!pr.used)
+                continue;
+            connected = true;
+            if (pr.slot < 0)
+                continue;
+            std::string n = getName(pr.readySeen ? pr.ready.name : pr.lobby.name);
+            if (n.empty())
+                n = tr("Online player");
+            joined += (joined.empty() ? "" : ", ") + n + " (" + std::to_string(pr.slot + 1) + ")";
+        }
     }
-    if (remote.empty())
-        remote = tr("Online player");
     l0 = trf("Name: %s   (change it in Options)", myName());
     if (mode == 0) {
         return; // split screen: nothing to add
     } else if (mode == 1) {
         l1 = trf("Online: Host   Your code: %s", g_code ? showCode(g_code) : std::string("-"));
-        l2 = !g_problem.empty()  ? trf("Problem: %s", g_problem)
-             : g_remoteSlot >= 0 ? trf("%s joined as player %s", remote, std::to_string(g_remoteSlot + 1))
-             : ready             ? trf("%s is ready", remote)
-                                 : tr(g_havePeer ? "Online player connected, choosing a car"
-                                                 : "Waiting for a player: give them the code");
+        l2 = !g_problem.empty() ? trf("Problem: %s", g_problem)
+             : !joined.empty()  ? trf("Joined: %s", joined)
+                                : tr(connected ? "Online player connected, choosing a car"
+                                               : "Waiting for a player: give them the code");
     } else {
         bool searching = !g_havePeer, long_ = GetTickCount64() - g_findSince.load() > 8000;
         l1 = g_code ? trf("Online: Join   Code: %s", showCode(g_code)) : tr("Online: Join");
         l2 = !g_problem.empty() ? trf("Problem: %s", g_problem)
+             : g_full           ? trf("Problem: %s", tr("that game is full (4 players)"))
                                 : tr(searching ? (long_ ? "No game with this code on this network yet. Still looking..."
                                                         : "Looking for the game on this network...")
                                      : heard   ? "Connected: press START and choose a car"
@@ -1521,7 +1694,7 @@ void net_vblank() {
         }
         static int hello = 0; // tell the host where to send, once a second
         if (hello++ % 60 == 0)
-            sendto(g_sock, "hi", 2, 0, (sockaddr *)&g_peer, sizeof g_peer);
+            sendAll("hi", 2);
         if (net_match_active())
             clientApply();
         else {
@@ -1529,17 +1702,36 @@ void net_vblank() {
             g_inbox.clear();
         }
     } else {
+        if (!net_match_active()) { // PCs that went quiet (left, closed the game) make room for others
+            std::lock_guard<std::mutex> lk(g_mx);
+            bool any = false;
+            for (int i = 0; i < MAX_PEERS; i++) {
+                Peer &pr = g_peers[i];
+                if (pr.used && g_vblankCount - pr.heardAt > PEER_TIMEOUT && pr.slot < 0) {
+                    rt_log("[net] PC %d left\n", i + 1);
+                    pr = Peer();
+                }
+                any |= pr.used;
+            }
+            g_havePeer = any;
+        }
         if (g_havePeer && g_vblankCount % 30 == 0)
-            sendto(g_sock, (const char *)&MAGIC_HELLO, 4, 0, (sockaddr *)&g_peer, sizeof g_peer);
-        if (g_setupUntil >= g_vblankCount && g_vblankCount % 10 == 0 &&
-            g_havePeer) // the match setup, repeated (UDP may lose one)
-            sendto(g_sock, (const char *)&g_setupOut, sizeof g_setupOut, 0, (sockaddr *)&g_peer, sizeof g_peer);
+            sendAll(&MAGIC_HELLO, 4);
+        if (g_setupUntil >= g_vblankCount && g_vblankCount % 10 == 0) { // the match setup, repeated (UDP may lose one)
+            std::vector<std::pair<sockaddr_in, Setup>> to;
+            {
+                std::lock_guard<std::mutex> lk(g_mx);
+                for (auto &pr : g_peers)
+                    if (pr.used && pr.slot >= 0 && pr.setup.magic == MAGIC_SETUP)
+                        to.push_back({pr.addr, pr.setup});
+            }
+            for (auto &[addr, s] : to)
+                sendto(g_sock, (const char *)&s, sizeof s, 0, (const sockaddr *)&addr, sizeof addr);
+        }
         if (net_match_active()) {
             hostSend();
-            if (g_havePeer) {
-                g_padsOut.frame = (u32)g_vblankCount;
-                sendto(g_sock, (const char *)&g_padsOut, sizeof g_padsOut, 0, (sockaddr *)&g_peer, sizeof g_peer);
-            }
+            g_padsOut.frame = (u32)g_vblankCount;
+            sendAll(&g_padsOut, sizeof g_padsOut);
         }
     }
     if (g_vblankCount % 300 == 0 && net_match_active()) { // scoreboard: Kills is the float at player +0x14a8 (docs/16)

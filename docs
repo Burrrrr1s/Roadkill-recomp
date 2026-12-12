@@ -1,64 +1,108 @@
-# 18 — Languages
+# Online step 3: host sends state, client applies it (prototype, 2026-12-11)
 
-The port runs the US program (SLUS_206.87, 60 fps). French, Spanish and Italian text comes from the Europe disc (SLES_518.42, "En,Fr,Es,It"). The Europe program itself is not used: the US one already has the same translation system, and the Europe one would need every fix redone plus 50 Hz timing.
+`runtime/net.cpp`, hooked into every VBLANK (`hw.cpp`). Uses the findings of docs/16 (all match objects are pools at the same address on every PC).
 
-## The game's translation system (newmsg.cpp)
+## How it works
 
-| What | Where |
-|---|---|
-| load the list | `FUN_001c90b8(".\msglist.txt")`, called once at start from FUN_001abd18 |
-| keys (English text) | pointers at 0x5aca78, 2000 at most |
-| translations | pointers at 0x5ae9b8, same order |
-| count / buffer | 0x4cc448 / 0x4cc44c (game malloc FUN_0032ca58, freed by FUN_001c95d0 on exit) |
-| look up | `FUN_001c9608(text)`: binary search with strcmp (FUN_00332d0c), returns the translation or the text itself; ~560 callers |
+- `RK_NET=host:<port>` (or `host:127.0.0.1:<port>` to listen on this PC only, which avoids a firewall prompt in tests) / `RK_NET=client:<host>:<port>`. UDP. The client says "hi" once a second; the host sends to whoever spoke last.
+- While a match is on screen (`net_match_active()`: the match frame, FUN_0018dc40, was drawn in the last 10 VBLANKs), the host sends at every VBLANK the 32-bit words that changed since its last packet in the state regions, as runs `{addr, count, words}` in packets of at most 1200 bytes. Every 60 VBLANKs it sends every word (keyframe), so lost packets heal.
+- State regions: vehicles `0x43f958-0x455f58`, players `0x46fe68-0x4764b8`, weapon / suspension pool `0xed0000-0xee0000`. The client only writes inside these.
+- Never sent (offsets in each vehicle / player slot):
+  - **+0x4c, +0x50: quadtree cell and next-in-cell link** (core/quadtree.cpp FUN_0022b370). These point into the quadtree, which is not copied. In the first test the host's values made the client's cell list circular and the client hung in FUN_0022b370. Any other link into an uncopied structure will cause the same kind of hang.
+  - fields written while drawing (docs/16).
+- The client applies everything received at its next VBLANK: after it drew a frame, before it simulates the next. Its own physics then runs one step from the host's state.
 
-File format: a header (`Version` 0, `Double byte support` 0, `Double byte font` "..."), then one line per text: `"English", "translated"`. Inside quotes: `\n`, `\t`, `\'`, `\\`; a quote ends the text. The character set is Windows-1252. The game's fonts already have the accented letters; US and Europe fonts are the same apart from NOTEVOFONT.
+## Test (`tools\nettest.ps1`)
 
-The US disc has no msglist.txt: its `engtxt.pod` holds only a build list. So nothing is translated there. The Europe disc has `fretxt.pod`, `spatxt.pod` and `itatxt.pod`, each one `MSGLIST.TXT` with 1137 texts.
+Host and client copies of the test exe on one PC, both in sync mode with the same menu script (so they load the same arena; the arena choice depends on the clock otherwise). Only the host gets in-match input: player 2 drives, steers into a wall, then fires. Host shows player 1 (`RK_VIEW=1`), client shows player 2.
 
-## What the port does (runtime/lang.cpp)
+Result:
+- The client shows player 2 driving, hitting the wall with crash damage (bodywork deformed, parts flying), driving on, and gun smoke while firing, all from the host.
+- Car 2 position, host vs client: VBLANK 5000: (1077.73, 19.947, 792.85) vs (1077.57, 19.948, 792.89); VBLANK 6000: (26.15, 19.47, 725.42) vs (25.93, 19.47, 725.45). The difference is about one frame of movement.
+- No hang over the whole match (about 3000 VBLANKs of copying).
+- Traffic: about 5.5 packets and 3.6 KB per VBLANK, about 210 KB/s with keyframes. Too much for some connections; to be reduced (send every 2nd VBLANK, quantise, compress, keyframes in pieces).
 
-- **Hook:** `001c90b8 wrap:msglist_load` (overrides.txt). After the game's own load (which finds nothing), it fills the tables itself:
-  - the chosen language's list;
-  - the texts this port added (table `OURS`, UTF-8 in the source, converted to Windows-1252);
-  - sorted with std::map, which uses the same byte order as strcmp.
-- **Settings:** `language=0..3` in roadkill.cfg (English, French, Spanish, Italian), and `eu_iso=` for the Europe disc image.
-- **Where the text comes from:**
-  - `languages\french.txt` / `spanish.txt` / `italian.txt` beside the exe, if present.
-  - Otherwise the Europe image: `eu_iso=`, else any `.iso` beside the US image or the exe that holds SLES_518.42, else a file dialog (once per session, never in test runs).
-  - Text read from the image is saved to `languages\`. After that the Europe disc is not needed, and the files can be edited.
-- **Changing the language while playing:** Options → Language (title Options and pause Options). The tables are freed and filled again. Then:
-  - Rows the current page already built (and the pause tab names) are put through `lang_retranslate`: what is on screen → its English text (reverse table) → the new language.
-  - Copies the game made once at start are rewritten, in the game object `rd32(0x4cb850)`:
-    - control names at +0x59a4 + i*0x20 (English at +0x5504, 37 of them);
-    - controller layout names ("Default") at +0x5f70 + k*0x14c, with +0x660c of them.
-  - Anything else the game looks up each time it builds a page or draws, so it changes on the next page.
-- **A language whose text can't be found** is skipped (the row moves on to the next one, ending at English).
+## Step 4: the client's controller drives its player on the host
 
-## Our own texts
+- Client, during a match: this PC's player 1 controls (keyboard + first pad, plus the slot's test script) drive the client's own slot (`RK_VIEW`); slot 1 gets nothing. Every VBLANK it sends `{"RKI1", frame, slot, buttons, 4 stick bytes}` (16 bytes) to the host. It also feeds that input to its own copy, so its car reacts at once until the host's state arrives.
+- Host: keeps the newest input per slot (by frame number; older packets are ignored). While a match is on and the input is less than 30 VBLANKs old, that slot uses it instead of anything on the host PC, and counts as plugged in. Otherwise the host's own controls apply again.
+- pad.cpp hooks: `net_client_slot()`, `net_send_pad()`, `net_remote_pad()`.
+- Test (`nettest.ps1 -ClientIn2 ...`): same moves as the step 3 test, but given only to the client; the host has no in-match input. Host log: "client plays player 2". Host car 2 drives from z -668.6 to 792.6 (wall crash at about VBLANK 5000), then on to x -34.8 by VBLANK 6000. Client vs host: 1078.27 vs 1079.58 at 5000, -36.28 vs -34.83 at 6000 (about one frame of movement: the client's own steps between the host's states). Client screenshots: driving, wall crash, firing.
+- Traffic client -> host: 16 bytes per VBLANK (about 1 KB/s).
 
-Everything net.cpp and hle.cpp add goes through `tr()` / `trf()` ("%s" parts). Limits:
-- menu rows hold 63 characters (64 bytes, then the row's page fields);
-- the lines at the bottom of the screen hold 75 (title item slots 12..23 run up to the buttons at +0x720);
-- the "Start Game" hint is replaced by "Change", 15 characters.
+## Starting the same match (lobby on the game's own screens)
 
-The armed Exit/Quit row texts were shortened to fit 63 ("Press again to go to the title (unsaved progress is lost)"). The yes/no question of Save Game is put into the game's own buffer in English; the game translates it through the table (OURS is in it).
+Multiplayer screens (core/ui.cpp, UI object at `*0x4cda70`; both called with 2 every frame):
+- Join screen `FUN_002b1540`. Per slot, UI +0x744: 3 empty ("Press START" / "Insert controller"), 4 choosing (car, controls), 5 finished ("Waiting..."). It moves on when no slot is choosing and at least 2 are finished, and then sets every slot to 6 with UI +0x754 = 1 for each player. Each slot's choices are 7 words at `0x48c8a4 + slot*0x1c` (car first).
+- Arena screen `FUN_002b2428`. Rows: arena `DAT_0048c8a0` (index into the level table at game +0x276c, 0x78 per level, e.g. 1 = DM1.SIT), kill limit `DAT_004cda98` (5-30), an on/off option `DAT_004cda9c`. Confirm (UI +0x720 byte) counts the players, copies each slot's row into its player (car, team, flags, handicap), sets game +0x54d4 = arena and starts loading.
 
-The title Options page has 11 rows now (Language added), so its rows are drawn at 90% spacing (`g_rowScale`) to keep clear of the button hints.
+Handshake (`net.cpp`, wraps `mp_join_screen` and `mp_arena_screen`):
+1. The host answers the client twice a second ("RKH1").
+2. Client join screen: when its player 1 is finished, it sends "ready" with its row ("RKR1", every 30 VBLANKs). Once the host has answered, the client's first empty slot is shown as finished (stands in for the host's player), so the client moves on to the arena screen, where its own confirm is held back ("waiting for the host to start").
+3. Host join screen: on "ready", the first empty slot becomes the client's player: finished, with the client's row. The host's screen can now move on, because there are 2 players.
+4. Host arena confirm: the client's row is written once more, the match starts, and the host sends the setup ("RKS1": match id, the client's slot, arena, kill limit, option, all 4 rows, the 8 slot words), repeated every 10 VBLANKs for 10 s.
+5. Client arena screen: writes the setup in, takes the given slot as its own player (view and controls), and confirms. Both copies load the same match.
+- Slots played on another PC count as plugged in (`net_remote_plugged`). Without that, the client paused with "Please reconnect the controller to controller port 1-B".
+- Test scripts follow the controls they stand for: on a client in a match, the player 1 script (`RK_INPUT`) drives the client's slot.
 
-## Not translated
+Test (no sync mode, one player per PC, both go through the same menus; only the client drives in the match): host "the client joins as player 2", "match started: arena 1, kill limit 20, client is player 2"; client "starting the host's match ... you are player 2". Car 2 on host vs client: VBLANK 5000 (340.25, 7.96, -323.97) vs (341.78, 7.96, -322.86); 6000 (265.553, 7.972, 130.394) vs (265.556, 7.972, 130.394). Client screenshots: driving, wall hit with sparks, full screen as player 2.
 
-- Pictures with English words in them (loading screens, the FAILURE stamp, ...): the Europe ps2art.pod is ~1 MB bigger, and might hold other versions. Not looked at yet.
-- Speech and radio: the Europe disc has the same PS2SOUND.POD.
-- Movies.
+## Host / Join on the join screen (no settings to type outside the game)
 
-## Mission help texts and accented letters (lang.cpp)
+- The join screen is pages 3 (press START), 4 (choosing), 5 (finished), one per slot (UI +0x744 = page; page functions at 0x48d570; 6 = arena screen, 7 = title options). All three are wrapped (`mp_join_press_start`, `mp_join_choosing`, `mp_join_screen`); the online controls and status run once per frame on whichever is up.
+- Player 1: **L1 / R1** switch Online between Off, Host and Join (saved as `online=` in roadkill.cfg; the network starts, stops or restarts at once). In Join, **Select** opens the host address for typing (saved as `host=`; port 27015 unless `address:port`): keyboard (Enter done, Esc cancel, Backspace), or controller (left/right move, up/down change a character, Cross done, Circle cancel). While typing, the game sees nothing pressed until every button is let go afterwards.
+- Two lines at the bottom left (`ui_text` in hle.cpp, the game's font at the options' size): mode and address, then state: Host "Waiting for a player to join" / "Online player connected, choosing a car" / "... joined as player 2"; Join "Connecting..." / "Connected: press START and choose a car" / problems (port in use, address not found). The client's arena screen shows "Online: waiting for the host to start the match".
+- Host shows this PC's address: the one Windows would send from (a UDP socket connected to 8.8.8.8 picks the route, nothing is sent). The first address of the host name was a virtual adapter (172.20.144.1) here.
+- `RK_NET` still fixes the role for tests (L1/R1 then do nothing). `RK_NET_BIND=127.0.0.1` makes Host listen on this PC only (tests: no firewall prompt). A real host listens on every network, so Windows asks once to allow it through the firewall. Over the internet, the host's router must forward UDP port 27015 to the host PC; on the same home network nothing is needed.
+- Tests (`nettest.ps1 -HostCfg/-ClientCfg`, no RK_NET): host starts Off, its script presses R1 on the join screen -> Host; client cfg Join 127.0.0.1 -> connects, lobby, match, client drives player 2 (both x 324.97 at VBLANK 6000). Second test: client cfg 127.0.0.2 (wrong); its script presses Select, Left, Down, Cross -> address 127.0.0.1, saved, reconnects, match runs. Keyboard typing (WM_CHAR) is not tested by script.
 
-- **Placeholders.** Help texts like "Press [Hand Brake] to use the handbrake." are finished by the script command (FUN_0017b048): each `[name]` is replaced with the button (FUN_001ed008) *before* the translation lookup, so the lookup never matched (the list's keys keep the placeholders).
-  - Wrap of FUN_001ed008: remembers button text -> `[name]`.
-  - Wrap of FUN_001c9608: on a miss, puts the placeholders back, looks up again, puts the buttons into the translation, and returns a copy in game memory (malloc, once per text).
-  - Tested: "Appuyez sur [icon] pour freiner ou s'arrêter."
-- **Signed characters.** The font functions FUN_00189b58, FUN_0018b0d0 (draw a character), FUN_0018bdb8 and FUN_0018bdf0 (width) get each character as a signed char, so bytes 0x80+ arrived as -128..-1. The wraps make such values 0..255 again.
-  - The widths are right now.
-  - In the tutorial box the accented letters themselves still came out blank in the test runs (another path draws them; not followed further).
-- **The Europe font is not needed.** The Europe NOTEVOFONT is laid out differently, but the US font already has all the accented letters. Swapping in the Europe font was tried and dropped. (Each level package in PS2PKG.POD also holds a copy of the font picture, 15 in all.)
+## Weapons, kills, health (2026-12-11/12)
+
+- The host sends every slot's controls each VBLANK of a match ("RKP1", 32 bytes); the client presses them for the other cars, so it fires their weapons where the copied cars are. Weapon instances (`C*Inst`, 20 per vehicle, found by vtable 0x49cb00 + k*0x240 at object +4, size from the heap block header) are never sent: copying them gave the client the host's after-firing state together with the press, so its copy never fired.
+- Health: **vehicle +0x2a14** (float, 1 = full, <= 0 = destroyed; `CVehicle::getDamageState`), +0x2a18 = damage it can take (250). Copied with the vehicle. Kills: player +0x14a8 (float).
+- Test aid `RK_TELEPORT=<vblank>:<slot>:f<n>`: car `slot` 25 units ahead of car n, along the way car n moved since the first such entry (the words at vehicle +0x10..0x3c are not a rotation matrix, as docs/16 guessed). Each PC logs `[net] <vblank> kills a b c d` every 300 VBLANKs.
+- Test: client's player 2 fires the machine gun at the host's car 0 parked in front. Health host vs client: 0.94/0.93, 0.50/0.50, 0.11/0.11, dead at about VBLANK 7000 on both, respawn at 1.0; kills `0 1` on both at the same time. (A first run where car 0 landed beside car 1 did almost no damage: aim, not network.)
+
+### Health bar showed full on the host (fixed)
+Seen by the user: a car on fire while the bar stayed full. The game draws each player's HUD apart from the views: `FUN_001d87d0(hud, n)` (health bar `FUN_001d8bc8`, nitrous, weapons, kills) and `FUN_001d5110(hud, n)`, for every player. netview gave every player the full-screen region, so all HUDs landed on the same spot and player 2's (full) bar covered player 1's. Sync-mode check, same match: split screen bar at 12%, view 1 alone full. Now only this PC's player gets the full-screen region, and the other players' HUDs are skipped (`view_hud`, `view_hud_extra` in overrides.txt). Online test after the fix: host bar 42% at health 0.424; client shows its own HUD (full bar, not hit).
+
+## Multiplayer menu and 8-digit codes (2026-12-12; replaces L1/R1 and address typing)
+
+- Opening Multiplayer now shows, on the first join page (page 3; its panels are hidden meanwhile) **Split-Screen / Online**; Online leads to **Host a game / Join a game**; Join asks for the **8-digit code** (shown as `1234 5678`; keyboard digits, or Up/Down + Left/Right; Enter/X join, Esc/Triangle back). Back (Triangle) on the first screen returns to the title. While these screens are up the game sees no buttons (text entry); afterwards it gets them again once all are let go.
+- Split-Screen: network off, the game's own screens as before. Host: a new random code, shown large at the top of the join screen ("Code: 1234 5678") and in the status line. Join: looks for the code on this network; status "Looking for the game on this network..." / "No game with this code on this network yet. Still looking..." / "Connected: press START and choose a car".
+- **Same network only, no server.** The joining PC sends "RKQ1"+code twice a second to 255.255.255.255, to each local address's x.y.z.255 (/24 home networks) and to 127.0.0.1, port 27015; the host with that code answers "RKA1"+code, and the answer's sender becomes the host. The host ignores queries for other codes. Windows asks once to let the host through its firewall.
+- The network is off at start-up and when the title screen is shown (`net_on_title`, called by the title wrapper in hle.cpp); only these screens start it. cfg: `online=` keeps the last choice, `host=` the last code typed (prefilled next time; an address there still works with RK_NET-less tests). Select (name) works only in online games; split screen shows no extra lines.
+- Test aid: `RK_TESTCODE=<8 digits>` fixes the host's code. Tests: host Online -> Host (code 12345678), client Online -> Join -> code -> "found the game 12345678 at 127.0.0.1:27015", lobby, match, client drives player 2. Second test, one copy: Back -> title -> Multiplayer -> Split-Screen -> normal join/arena screens -> 2-player split-screen match.
+- Not tested: two real PCs (broadcast across a router/Wi-Fi), the Windows firewall prompt, a second match after returning to the title (the network stops at the title, so the host must host again).
+
+## Live car select and arena (2026-12-12)
+
+- "RKL1" lobby message, both ways, every 6 VBLANKs outside a match (`sendLobby`): this PC's player 1 page (UI +0x744: 3 press START, 4 choosing, 5 finished, 6 arena screen), its cursor (+0x734), its row of the choices table (0x48c8a4: car, controls, inverted, vibration, handicap, car-chosen flag), name, and the arena screen's arena/kill limit/option.
+- `lobbyStep` (every frame on join pages 3/4/5) shows the other PC's player in a slot of this screen: host = the client's slot (g_remoteSlot), client = a stand-in slot for the host's player (g_standSlot, counted as plugged in by `net_remote_plugged` outside a match, or the game puts it back to page 3 every frame). Page, cursor and row are written each frame, so the car model, options cursor and "Waiting..." follow live; the other PC's arena screen counts as finished. When it moves into "choosing" while this PC's player is finished, page 4's set-up (op 0: its option lines in the shared UI item list) is run; never while this PC's player is on page 3 or 4 (it would replace page 3's items: START then jumped straight to finished).
+- The screen moves on only when nobody is choosing, so each side waits for the other to finish.
+- Client arena screen: takes the host's arena, kill limit, power-ups and cursor every frame, its own up/down/left/right (UI +0x721..0x727) are cleared; line "Online: the host is choosing the arena". The match still starts with the host's setup message.
+- Tested (loopback): both sides browsed cars at different times; each saw the other's car change (Fireball, Razor, Brahma, Shag), options cursor and "Waiting..."; the client's arena screen followed Hotel -> Aircraft Carrier -> Arena; match started on the host's arena.
+- The older "ready" message is kept (the arena-screen setup uses it; a copy without the lobby message still works the old way).
+
+## Player names (2026-12-12)
+
+- Setting `name=` in roadkill.cfg (up to 15 characters, spaces allowed; empty = "Player"). On the multiplayer join screen a third status line shows "Name: ... (Select: change)". **Select** opens the name for typing in any online mode (keyboard, or controller: up/down change a character, left/right move, Cross done, Circle cancel); in Join the host address follows. (Before, Select opened only the address.)
+- The client sends its name in "ready" (RKR1 + 16 bytes); the host sends all 4 names with the setup (RKS1 + 4 x 16 bytes): slot 1 = the host's name, the client's slot = its name, other players on the host "Player n". The host's lobby line reads "<name> joined as player 2".
+- In an online deathmatch (game mode, game +0x54dc == 2) the HUD's "Kills %d" (`FUN_001de6c8`, core/overlay.cpp; wrap `mp_hud_kills`) is replaced by one line per player of the match, "name   kills", each in that player's colour, leader on top (sorted by kills; ties keep player order) (player +0x14b0), with the game's own HUD text call (`FUN_0018b548`, text on the guest stack). Offline it is unchanged.
+- Kill feed (`CMessageKill::vf1`, 0x1d3c00(msg, &x, &y), wrap `mp_kill_feed`): draws "killer [weapon] victim" at (x + 8, y + 0x20) using the names at **player +0x8c** (16 bytes, "Player1"...). Online, each PC writes the online names there during the match (the block is also sent by the host), and the feed is moved down to start at half the screen height so it no longer covers the list. Test: "Bob [weapon] Red Fox" at mid-height on both screens.
+- Test: host "Red Fox", client "Bob"; both screens list "Red Fox 0" (orange) and "Bob 1" (green) after Bob's kill. Controller typing: Select, Up, Up, Cross turned "Red Fox" into "Red FoxB", saved in the cfg.
+
+## Not done yet
+- Pickups, projectiles (secondary weapons), match end: not tested on a client. Respawn and kills: tested (above).
+- 3-4 players.
+- After a match: back to the menus and a second match not tested.
+- The client gets no message on screen while it waits for the host (log only).
+- Smoothing / prediction of the client's own car (step 5).
+
+## Up to 4 PCs (2026-12-12)
+
+- The host keeps up to 3 joined PCs (`g_peers`), each found by its address; any packet from a new address joins while there is room. A PC asking for the code when 3 are in gets "RKF1" (full) instead of the answer; its join screen shows "Problem: that game is full (4 players)". A PC silent for 5 s outside a match is dropped; on the join screen, a PC whose lobby stops for 1 s frees its slot.
+- Join screen: each joined PC's player gets its own free slot on the host (`Peer::slot`, `isPeerSlot`). The host sends each PC a "room" ("RKM1"): all 4 slots' page, cursor, row and name, the arena values, and that PC's own slot ("you"). The client shows every other player in its own free slots (`g_stand[host slot]`), and its arena screen follows the host's slot 1 there.
+- Match start: one setup per PC (same table, names and joins; its own slot). State packets, every slot's controls and the hello go to all PCs alike (`sendAll`, `hostSend`).
+- The game moves to the arena screen once nobody is choosing and 2 players are finished, so the host should finish its own car last, once everyone has joined.
+- Test (host + 3 clients on one PC, `RK_TESTCODE`, `RK_NET_BIND=127.0.0.1`): host "Joined: Bob (2), Ann (3), Cat (4)"; each client showed the 3 other players choosing live; "match started: arena 2, kill limit 20, 3 other PC(s)"; clients "you are player 2/3/4"; all 4 copies logged the same kills every 5 s through the match, and the HUD list showed Red Fox, Bob, Ann, Cat.

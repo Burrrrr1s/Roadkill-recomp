@@ -45,12 +45,13 @@ Keyboard, Xbox-style (XInput) controllers and PS5 DualSense controllers all work
 Multiplayer → **Split-Screen** or **Online**.
 
 - **Split-Screen:** up to 4 players on one PC, one controller each.
-- **Online:** both PCs must be on the **same home network**. Internet play isn't supported.
-  - **Host a game:** you get an 8-digit code. Give it to the other player.
+- **Online:** up to **4 PCs**, one player each, all on the **same home network**. Internet play isn't supported.
+  - **Host a game:** you get an 8-digit code. Give it to the other players. Choose your own car last, once everyone has joined: the game moves on to the arena screen as soon as nobody is still choosing.
   - **Join a game:** type the host's code.
   - The first time you choose Online, you are asked for the name shown in the match. You can change it later in **Options → Online Name**.
   - The first time you host, Windows asks to let the game through its firewall. Allow it, or the other PC can't connect.
-  - If the joining PC can't find the game, check that both PCs are on the same network and not on a "guest" Wi-Fi network.
+  - If the joining PC can't find the game, check that all PCs are on the same network and not on a "guest" Wi-Fi network.
+  - **Friends far away:** a virtual LAN such as **ZeroTier** should work, as long as every PC has joined the same ZeroTier network. Windows often treats that network as "Public": in the firewall prompt allow Public networks too, or set the ZeroTier network to Private.
 
 ## Languages
 
@@ -64,7 +65,7 @@ To replace a texture, save your picture (for example an upscaled one) in `textur
 
 ## Known limits
 
-- Online play is local-network only, for 2 PCs.
+- Online play is local-network only, for up to 4 PCs.
 - Only the USA version of the game runs. The Europe disc is used only for its French, Spanish and Italian text.
 - Pictures with words in them, speech and movies stay in English.
 
