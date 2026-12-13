@@ -2,14 +2,14 @@
 
 # Roadkill recomp
 
-A native Windows version of the PlayStation 2 game **Roadkill (USA)**. The game's program has been translated into PC code (a static recompilation), so it runs without an emulator. It adds higher resolutions, widescreen, split screen, and online play on your home network.
+A native Windows version of the PlayStation 2 game **Roadkill**. The game's program has been translated into PC code (a static recompilation), so it runs without an emulator. It adds higher resolutions, widescreen, split screen, and online play on your home network.
 
 **You need your own copy of the game.** The game's disc image is not included, and the game won't run without it.
 
 ## What you need
 
 - Windows 10 or 11, 64-bit, with a DirectX 11 graphics card.
-- A disc image (`.iso`) of **Roadkill (USA)** for PlayStation 2 (product code SLUS-20687), made from your own disc. Any file name works.
+- A disc image (`.iso`) of **Roadkill** for PlayStation 2, made from your own disc: the **USA** version (SLUS-20687) or the **Europe** version (SLES-51842). Any file name works.
 
 ## How to start
 
@@ -55,7 +55,9 @@ Multiplayer → **Split-Screen** or **Online**.
 
 ## Languages
 
-English, French, Spanish and Italian: **Options → Language**. The French, Spanish and Italian text comes from the Europe disc of Roadkill (SLES-51842). The first time you pick one of them, the game looks for that disc image next to your US one, and asks for it if it can't find it. It keeps the text in a `languages` folder next to the exe, so the Europe disc is only needed once.
+English, French, Spanish and Italian: **Options → Language**. The French, Spanish and Italian text comes from the Europe disc of Roadkill (SLES-51842).
+- **Playing from the Europe disc:** everything is on it. The movies also play in your language.
+- **Playing from the USA disc:** the first time you pick another language, the game looks for a Europe disc image next to your US one, and asks for it if it can't find it. It keeps the text in a `languages` folder next to the exe, so the Europe disc is only needed once. The movies stay in English.
 
 ## Textures and replacements
 
@@ -66,7 +68,7 @@ To replace a texture, save your picture (for example an upscaled one) in `textur
 ## Known limits
 
 - Online play is local-network only, for up to 4 PCs.
-- Only the USA version of the game runs. The Europe disc is used only for its French, Spanish and Italian text.
+- Either disc runs the USA version of the game program at 60 frames per second. With the Europe disc, the port makes that program from the disc's own (a small patch inside the exe), so other releases of the game (Japan, other Europe printings) are not accepted.
 - Pictures with words in them, speech and movies stay in English.
 
 ## Source code

@@ -10,6 +10,7 @@ Roadkill recomp is a *static recompilation*: a tool reads the game's PS2 program
   pacman -S --needed mingw-w64-ucrt-x86_64-gcc make
   ```
 - Your Roadkill (USA) disc image (`.iso`, SLUS-20687), and the file `SLUS_206.87` copied out of it. 7-Zip can open `.iso` files.
+- Optional: `SLES_518.42` from the Roadkill (Europe) disc, in the same folder. With it, `make gen` (or `make eupatch`) builds a small patch into the exe (`tools/mkpatch.cpp`, `runtime/eupatch.cpp`) so players can use the Europe disc alone. Without it the build still works but needs the USA disc.
 
 FFmpeg (only the MPEG-2 decoder, LGPL) is included prebuilt in `ffmpeg/`. To build it yourself, see `docs/10-movies.md`.
 
@@ -65,6 +66,7 @@ Run `build/roadkill.exe`. On first start it asks for the disc image.
 | `savefile.cpp`, `memcard.cpp` | Saves: one file in `saves/` instead of a memory card. |
 | `net.cpp`, `netview.cpp` | Online play on the local network, and one full-screen view per PC. |
 | `lang.cpp` | Languages: French, Spanish and Italian text from the Europe disc. |
+| `eupatch.cpp` | Europe disc only: makes the USA program from the Europe disc's program with the built-in patch. |
 | `texextract.cpp`, `texpack.cpp`, `texpack.h` | Texture export (`textures/extracted`) and replacement (`textures/replacements`). |
 
 ### Reading the runtime

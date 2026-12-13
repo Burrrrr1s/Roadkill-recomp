@@ -24,16 +24,42 @@ static std::vector<u8> readFile(const std::string &p) {
     return v;
 }
 
-// The disc image: --iso, else iso= in roadkill.cfg, else asked for once with a file dialog (any name; it must hold SLUS_206.87,
-// the Roadkill (USA) program). Scripted tests (RK_INPUT) never ask: they fall back to the development copies.
+// The disc image: --iso, else iso= in roadkill.cfg, else asked for once with a file dialog (any name). It must be Roadkill (USA)
+// (holds SLUS_206.87, the program the port was built from) or Roadkill (Europe) (holds SLES_518.42, which eupatch.cpp turns into
+// SLUS_206.87; every other file the game reads is on that disc too). Scripted tests (RK_INPUT) never ask: they fall back to the
+// development copies.
 std::string window_exe_dir();
 std::string window_iso_path();
 void window_set_iso_path(const std::string &s);
 bool window_pick_iso(std::string &path, const std::string &message, const char *title = nullptr);
-static const char *const PROGRAM = "SLUS_206.87";
+static const char *const PROGRAM = "SLUS_206.87", *const PROGRAM_EU = "SLES_518.42";
+bool eu_patch_available();
+bool eu_patch_apply(const std::vector<u8> &sles, std::vector<u8> &out); // eupatch.cpp
+static std::vector<u8> readDiscFile(const char *name) {
+    u32 lsn, size;
+    std::vector<u8> v;
+    if (!iso_find(name, lsn, size))
+        return v;
+    v.resize((size + 2047) / 2048 * 2048);
+    if (iso_read(lsn, (u32)(v.size() / 2048), v.data()))
+        v.resize(size);
+    else
+        v.clear();
+    return v;
+}
+// USA disc, or the Europe disc release the patch was made for (checked by making the program once)
 static bool isoGood(const std::string &p) {
     u32 lsn, size;
-    return !p.empty() && iso_open(p) && iso_find(PROGRAM, lsn, size);
+    if (p.empty() || !iso_open(p))
+        return false;
+    if (iso_find(PROGRAM, lsn, size))
+        return true;
+    std::vector<u8> eu = eu_patch_available() ? readDiscFile(PROGRAM_EU) : std::vector<u8>(), out;
+    return !eu.empty() && eu_patch_apply(eu, out);
+}
+static std::string g_disc; // the disc image in use
+const std::string &disc_image() {
+    return g_disc;
 }
 
 // Test runs (RK_INPUT) never show the file dialog: they look for disc images in RK_DISC_DIR, or in a "disc" folder next to
@@ -69,7 +95,7 @@ int main(int argc, char **argv) {
                     break;
                 }
         } else {
-            std::string msg = saved.empty() ? "Roadkill needs your Roadkill (USA) PlayStation 2 disc image "
+            std::string msg = saved.empty() ? "Roadkill needs your Roadkill PlayStation 2 disc image, USA or Europe "
                                               "(.iso).\n\nChoose it on the next screen. You will only be asked once."
                                             : "The Roadkill disc image can't be found any more:\n\n" + saved +
                                                   "\n\nPlease choose it again.";
@@ -82,8 +108,9 @@ int main(int argc, char **argv) {
                     window_set_iso_path(p);
                     break;
                 }
-                msg = "That file isn't the Roadkill (USA) PlayStation 2 disc image:\n\n" + p +
-                      "\n\nPlease choose the .iso of the game.";
+                msg = "That file isn't a Roadkill (USA or Europe) PlayStation 2 disc image, or it is a release this "
+                      "version can't use:\n\n" +
+                      p + "\n\nPlease choose the .iso of the game.";
             }
         }
     }
@@ -97,6 +124,7 @@ int main(int argc, char **argv) {
         rt_log("[load] WARNING: cannot open ISO %s\n", iso.c_str());
     // textures\ beside the exe
     else {
+        g_disc = iso;
         rt_log("[load] disc image %s\n", iso.c_str());
         void texextract_start();
         texextract_start();
@@ -104,16 +132,15 @@ int main(int argc, char **argv) {
     std::vector<u8> e;
     if (!elf.empty())
         e = readFile(elf);
-    else { // the game program, straight from the disc
-        u32 lsn, size;
-        if (iso_find(PROGRAM, lsn, size)) {
-            e.resize((size + 2047) / 2048 * 2048);
-            if (iso_read(lsn, (u32)(e.size() / 2048), e.data()))
-                e.resize(size);
-            else
-                e.clear();
-        }
+    else { // the game program, straight from the disc (Europe disc: made from its own program)
+        e = readDiscFile(PROGRAM);
         elf = std::string(PROGRAM) + " on the disc";
+        if (e.empty()) {
+            std::vector<u8> eu = readDiscFile(PROGRAM_EU);
+            if (!eu.empty() && !eu_patch_apply(eu, e))
+                e.clear();
+            elf = std::string(PROGRAM) + " made from " + PROGRAM_EU;
+        }
     }
     if (e.size() < 0x34) {
         rt_log("cannot read ELF %s\n", elf.c_str());

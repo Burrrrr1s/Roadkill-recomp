@@ -8,6 +8,7 @@ languages/
 
 # made by the build from your own copy of the game (never upload these: they come from the game's program)
 SLUS_206.87
+SLES_518.42
 *.iso
 gen/
 gen_vu1/

@@ -50,10 +50,22 @@ static void bcdClock(u32 p) {
 }
 
 // =============================================================== libcdvd
+int lang_current(); // lang.cpp: 0 English, 1 French, 2 Spanish, 3 Italian
+// The Europe disc has each movie again under VIDEO\FR, VIDEO\ES and VIDEO\IT: in those languages, that copy plays when the disc
+// has it (\VIDEO\1\M1.PSS -> \VIDEO\FR\1\M1.PSS).
 HLE(003169b0) { // sceCdSearchFile(sceCdlFILE *fp, const char *name)
     std::string n = guest_str(A(1));
     u32 lsn, size;
-    bool ok = iso_find(n, lsn, size);
+    bool ok = false;
+    static const char *const langDir[] = {nullptr, "FR", "ES", "IT"};
+    const int lang = lang_current();
+    if (lang > 0 && lang < 4 && n.size() > 7 && !_strnicmp(n.c_str(), "\\VIDEO\\", 7)) {
+        std::string local = "\\VIDEO\\" + std::string(langDir[lang]) + n.substr(6);
+        if ((ok = iso_find(local, lsn, size)))
+            n = local;
+    }
+    if (!ok)
+        ok = iso_find(n, lsn, size);
     rt_log("[cd] SearchFile(\"%s\") -> %s lsn=%u size=%u\n", n.c_str(), ok ? "ok" : "NOT FOUND", ok ? lsn : 0,
            ok ? size : 0);
     if (ok) {
@@ -350,8 +362,9 @@ STUBM1(00323bd0)
 STUBM1(00323cb8)
 STUBM1(00323d68)
 STUBM1(00323e58)
-STUBM1(00324200) STUBM1(003248b8) STUBM1(00324968) STUBM1(00324ad0) STUBM1(00324c80) STUBM1(00324d28) STUBM1(00324f68)
-    STUBM1(003250b8) STUBM1(00325268) STUBM1(003236a0)
+STUBM1(00324200)
+STUBM1(003248b8) STUBM1(00324968) STUBM1(00324ad0) STUBM1(00324c80) STUBM1(00324d28) STUBM1(00324f68) STUBM1(003250b8)
+    STUBM1(00325268) STUBM1(003236a0)
 
     // Chooses the physics step of this frame (two sub-steps).  The original always simulates 1/30 s, or 1/60 s when the unused
     // flag at +0x10 is set.  Here: as much as really passed, 1 or 2 VBLANKs, so the game speed is right at 60 fps and at 30.

@@ -196,7 +196,10 @@ static bool isoFile(const std::string &path, const char *name, std::vector<u8> *
 static bool isEurope(const std::string &p) {
     return isoFile(p, "SLES_518.42", nullptr);
 }
+const std::string &disc_image(); // main.cpp: the disc the game runs from
 static std::string findEurope() {
+    if (isEurope(disc_image()))
+        return disc_image(); // playing from the Europe disc itself
     std::string p = window_eu_iso();
     if (!p.empty() && isEurope(p))
         return p;
